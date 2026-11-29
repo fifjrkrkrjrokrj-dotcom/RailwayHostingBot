@@ -413,7 +413,6 @@ from bot.database.db import database
 from bot.workers.deployment_worker import deployment_worker
 from bot.services.log_service import owner_log
 from bot.services.cleanup_service import cleanup_service
-from bot.services.telegram_log_handler import telegram_log_handler
 import uvicorn
 
 logging.basicConfig(
@@ -446,8 +445,6 @@ async def start_bot():
 
 
     await owner_log.set_client(app)
-    telegram_log_handler.set_client(app)
-    logging.getLogger().addHandler(telegram_log_handler)
     await deployment_worker.start()
     logger.info("Deployment worker started")
     await cleanup_service.start(interval=1800)

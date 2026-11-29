@@ -11,16 +11,34 @@ logger = logging.getLogger(__name__)
 
 
 class RailwayClient:
-    API_BASE = "https://backboard.railway.app/graphql/v2"
+    API_BASE = settings.RAILWAY_API_BASE
 
-    def __init__(self, token: str):
-        self.token = token
+    def __init__(self, token: str, is_project_token: bool = False):
+        self.token = (token or "").strip()
+        self.is_project_token = is_project_token
         self.session: Optional[aiohttp.ClientSession] = None
-        self.headers = {
-            "Authorization": f"Bearer {self.token}",
+        self.headers = self._build_headers()
+
+    def _build_headers(self) -> dict:
+        auth_header = (
+            {"Project-Access-Token": self.token}
+            if self.is_project_token
+            else {"Authorization": f"Bearer {self.token}"}
+        )
+        return {
+            **auth_header,
             "Content-Type": "application/json",
             "User-Agent": "PythonBotCloud/7.0",
         }
+
+    async def _set_auth_mode(self, is_project_token: bool):
+        if self.is_project_token == is_project_token:
+            return
+        self.is_project_token = is_project_token
+        self.headers = self._build_headers()
+        if self.session and not self.session.closed:
+            await self.session.close()
+        self.session = None
 
     async def ensure_session(self):
         if self.session is None or self.session.closed:
@@ -50,13 +68,13 @@ class RailwayClient:
                 
                 if "errors" in data:
                     raise Exception(f"GraphQL error: {data['errors']}")
-                return data.get("data", {})
+                return data.get("data") or {}
         except aiohttp.ClientError as e:
             logger.error(f"Railway API request failed: {e}")
             raise
 
     async def validate_token(self) -> bool:
-        query = """
+        me_query = """
         query {
             me {
                 id
@@ -65,10 +83,48 @@ class RailwayClient:
         }
         """
         try:
-            result = await self._query(query)
-            return bool(result.get("me", {}).get("id"))
+            result = await self._query(me_query)
+            if (result.get("me") or {}).get("id"):
+                return True
         except Exception:
-            return False
+            pass
+
+        # Fallback for Workspace-scoped tokens where `me` may not be authorized
+        projects_query = """
+        query {
+            projects(first: 1) {
+                edges {
+                    node {
+                        id
+                    }
+                }
+            }
+        }
+        """
+        try:
+            result = await self._query(projects_query)
+            if "projects" in result:
+                return True
+        except Exception:
+            pass
+
+        # Fallback for Project-scoped tokens using Project-Access-Token header
+        try:
+            await self._set_auth_mode(True)
+            pt_query = """
+            query {
+                projectToken {
+                    projectId
+                    environmentId
+                }
+            }
+            """
+            result = await self._query(pt_query)
+            if (result.get("projectToken") or {}).get("projectId"):
+                return True
+        except Exception:
+            await self._set_auth_mode(False)
+        return False
 
     async def get_account_info(self) -> dict:
         query = """
@@ -534,7 +590,7 @@ class RailwayClient:
             return False
 
     async def list_all_projects(self) -> list:
-        """List all projects under this token's account."""
+        """List all projects under this token's account or workspace."""
         query = """
         query {
             me {
@@ -555,12 +611,37 @@ class RailwayClient:
         try:
             result = await self._query(query)
             projects = []
-            workspaces = result.get("me", {}).get("workspaces", [])
+            workspaces = (result.get("me") or {}).get("workspaces", [])
             for ws in workspaces:
                 for edge in ws.get("projects", {}).get("edges", []):
                     node = edge.get("node", {})
                     if node.get("id"):
                         projects.append(node)
+            if projects:
+                return projects
+        except Exception as e:
+            logger.debug(f"me.workspaces projects query failed, trying direct projects query: {e}")
+
+        fallback_query = """
+        query {
+            projects {
+                edges {
+                    node {
+                        id
+                        name
+                        createdAt
+                    }
+                }
+            }
+        }
+        """
+        try:
+            result = await self._query(fallback_query)
+            projects = []
+            for edge in (result.get("projects") or {}).get("edges", []):
+                node = edge.get("node", {})
+                if node.get("id"):
+                    projects.append(node)
             return projects
         except Exception as e:
             logger.error(f"Failed to list all projects: {e}")

@@ -56,8 +56,8 @@ class DeploymentWorker:
                 try:
                     result = await client.get_deployment(dep["railway_deployment_id"])
                     if result and result.get("deployment"):
-                        status = result["deployment"].get("status", "unknown")
-                        if status in ("crashed", "failed", "sleeping"):
+                        status = (result["deployment"].get("status") or "unknown").upper()
+                        if status in ("CRASHED", "FAILED", "SLEEPING"):
                             await deployment_engine.restart_deployment(dep["deployment_id"])
                             logger.info(f"Restarted deployment {dep['deployment_id']} due to status: {status}")
                 except Exception as e:

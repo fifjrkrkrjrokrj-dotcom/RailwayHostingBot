@@ -110,10 +110,9 @@ class CleanupService:
                     services = await r_client.get_project_services_status(pid)
                     all_dead = True
                     for svc in services:
-                        dep_edge = svc.get("deployments", {}).get("edges", [])
-                        if not dep_edge:
+                        status = (svc.get("latest_status") or "").upper()
+                        if not status:
                             continue
-                        status = (dep_edge[0].get("node", {}).get("status") or "").upper()
                         if status in ("SUCCESS", "RUNNING", "BUILDING", "QUEUED", "DEPLOYING"):
                             all_dead = False
                             break

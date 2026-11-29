@@ -265,9 +265,9 @@ async def cb_my_bot(client: Client, query: CallbackQuery):
         ram_usage_str = "N/A"
         net_usage_str = "N/A"
         if token_doc:
+            r_client = RailwayClient(token_doc["token"])
             try:
                 # Live credit update
-                r_client = RailwayClient(token_doc["token"])
                 info = await r_client.get_account_info()
                 workspaces = info.get("me", {}).get("workspaces", [])
                 if workspaces:
@@ -317,9 +317,10 @@ async def cb_my_bot(client: Client, query: CallbackQuery):
                         else:
                             net_usage_str = f"{net_val:.1f} Bytes"
 
-                await r_client.close()
             except Exception as e:
                 logger.error(f"Failed to fetch live credits/usage for token: {e}")
+            finally:
+                await r_client.close()
 
         credits_str = f"${token_doc['credits']:.2f}" if (token_doc and "credits" in token_doc) else "N/A"
         bot_title = dep.get("dashboard_name") or f"{framework} ({dep['deployment_id'][:8]})"
@@ -1028,8 +1029,9 @@ async def cb_admin_cleanup_workshops(client: Client, query: CallbackQuery):
                 services = await r_client.get_project_services_status(pid)
                 all_dead = True
                 for svc in services:
-                    dep_node = svc.get("deployments", {}).get("edges", [{}])[0].get("node", {})
-                    status = (dep_node.get("status") or "").upper()
+                    status = (svc.get("latest_status") or "").upper()
+                    if not status:
+                        continue
                     if status in ("SUCCESS", "RUNNING", "BUILDING", "QUEUED", "DEPLOYING"):
                         all_dead = False
                         break

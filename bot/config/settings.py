@@ -33,7 +33,7 @@ class Settings:
     MAX_RUNTIME_HOURS: int = int(os.getenv("MAX_RUNTIME_HOURS", 24))
 
     GITHUB_TOKEN: Optional[str] = os.getenv("GITHUB_TOKEN", None)
-    RAILWAY_API_BASE: str = "https://backboard.railway.app/graphql/v2"
+    RAILWAY_API_BASE: str = "https://backboard.railway.com/graphql/v2"
 
     RATE_LIMIT: int = int(os.getenv("RATE_LIMIT", 5))
     RATE_LIMIT_WINDOW: int = int(os.getenv("RATE_LIMIT_WINDOW", 60))
