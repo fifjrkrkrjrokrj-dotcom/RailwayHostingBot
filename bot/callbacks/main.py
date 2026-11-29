@@ -1,3 +1,4 @@
+import html
 import time
 import asyncio
 import logging
@@ -11,7 +12,7 @@ from bot.keyboards.main import (
     start_keyboard, deploy_keyboard, my_bot_keyboard, variable_keyboard,
     admin_keyboard, confirmation_keyboard, force_sub_keyboard,
     support_keyboard, token_stats_keyboard, region_selection_keyboard,
-    domain_manager_keyboard, domain_delete_keyboard,
+    domain_manager_keyboard, domain_delete_keyboard, terminal_keyboard,
 )
 from pyrogram.types import InlineKeyboardMarkup
 from bot.deployment.engine import deployment_engine
@@ -61,6 +62,7 @@ async def callback_handler(client: Client, query: CallbackQuery):
         "support": cb_support,
         "live_terminal": cb_live_terminal,
         "runtime_logs": cb_runtime_logs,
+        "pause_logs": cb_pause_logs,
         "runtime_stats": cb_runtime_stats,
         "edit_vars": cb_edit_vars,
         "restart_bot": cb_restart_bot,
@@ -435,64 +437,128 @@ async def cb_support(client: Client, query: CallbackQuery):
 
 # --- LOGS AUTO-REFRESH SYSTEM ---
 ACTIVE_REFRESHES = {}
+ACTIVE_LOG_META = {}
 
-async def start_auto_refresh(client, chat_id, message_id, deployment_id, log_type):
+
+def _truncate_logs_tail(logs_text: str, max_chars: int = 2800) -> str:
+    if not logs_text:
+        return "No logs available yet."
+    if len(logs_text) <= max_chars:
+        return logs_text
+    trimmed = logs_text[-max_chars:]
+    nl = trimmed.find("\n")
+    if nl != -1 and nl < 200:
+        trimmed = trimmed[nl + 1:]
+    return "... (older logs trimmed)\n" + trimmed
+
+
+def render_terminal_view(
+    dep: dict,
+    log_type: str,
+    logs: str,
+    is_live: bool = True,
+    tick: int = 0,
+    max_ticks: int = 15,
+) -> str:
+    dep_id = dep.get("deployment_id", "")
+    bot_title = html.escape(dep.get("dashboard_name") or dep.get("framework") or f"Bot-{dep_id[:8]}")
+    raw_status = str(dep.get("status") or "unknown").upper()
+    status_badge = {
+        "RUNNING": "🟢 RUNNING",
+        "SUCCESS": "🟢 RUNNING",
+        "DEPLOYING": "🟡 DEPLOYING",
+        "BUILDING": "🟡 BUILDING",
+        "STARTING": "🟡 STARTING",
+        "STOPPED": "⚪ STOPPED",
+        "FAILED": "🔴 FAILED",
+        "CRASHED": "🔴 CRASHED",
+        "SUSPENDED": "🔴 SUSPENDED",
+    }.get(raw_status, f"⚪ {html.escape(raw_status)}")
+
+    title = "🛠 ʟɪᴠᴇ ʙᴜɪʟᴅ ᴛᴇʀᴍɪɴᴀʟ" if log_type == "build" else "🚀 ʟɪᴠᴇ ᴅᴇᴘʟᴏʏ ᴛᴇʀᴍɪɴᴀʟ"
+    updated_at = time.strftime("%H:%M:%S")
+    safe_logs = html.escape(_truncate_logs_tail(logs, max_chars=2800))
+
+    if is_live:
+        footer = f"⚡ <i>Live Stream Active (4s) • {tick}/{max_ticks}</i>"
+    else:
+        footer = "⏸ <i>Stream Paused — Tap 🔄 Refresh or ▶ Resume Live</i>"
+
+    return (
+        f"<blockquote><b>{title}</b></blockquote>\n"
+        f"<b>📦 Bot:</b> <code>{bot_title}</code>  •  <b>🆔</b> <code>{dep_id[:8]}</code>\n"
+        f"<b>📡 Status:</b> {status_badge}  •  <b>🕒</b> <code>{updated_at}</code>\n"
+        f"<pre><code class=\"language-bash\">{safe_logs}</code></pre>\n"
+        f"{footer}"
+    )
+
+
+async def start_auto_refresh(client, chat_id, message_id, dep: dict, log_type: str):
     key = (chat_id, message_id)
+    deployment_id = dep["deployment_id"]
+    ACTIVE_LOG_META[key] = (deployment_id, log_type)
     if key in ACTIVE_REFRESHES:
         try:
             ACTIVE_REFRESHES[key].cancel()
         except Exception:
             pass
-            
+
+    max_ticks = 15
+
     async def refresh_loop():
+        latest_logs = ""
         try:
-            for _ in range(15): # Refresh every 4 seconds for 60 seconds total
+            for tick in range(1, max_ticks + 1):
                 await asyncio.sleep(4)
                 try:
                     msg = await client.get_messages(chat_id, message_id)
                     if not msg or not msg.text:
                         break
-                    # Verify user is still on the log view
-                    expected_kw = "ʙᴜɪʟᴅ ʟᴏɢs" if log_type == "build" else "ᴅᴇᴘʟᴏʏ ʟᴏɢs"
-                    expected_kw_old = "ʟɪᴠᴇ ʙᴜɪʟᴅ ᴛᴇʀᴍɪɴᴀʟ" if log_type == "build" else "ᴀᴘᴘʟɪᴄᴀᴛɪᴏɴ ʀᴜɴᴛɪᴍᴇ ʟᴏɢs"
-                    if expected_kw not in msg.text and expected_kw_old not in msg.text:
+                    expected_kw = "ʟɪᴠᴇ ʙᴜɪʟᴅ ᴛᴇʀᴍɪɴᴀʟ" if log_type == "build" else "ʟɪᴠᴇ ᴅᴇᴘʟᴏʏ ᴛᴇʀᴍɪɴᴀʟ"
+                    if expected_kw not in msg.text:
                         break
                 except Exception:
                     break
-                    
+
+                fresh_dep = await database.get_deployment(deployment_id) or dep
                 if log_type == "build":
-                    logs = await deployment_engine.get_build_logs(deployment_id, limit=50)
-                    full_text = (
-                        f"🛠 <b>ʙᴜɪʟᴅ ʟᴏɢs</b> (ID: <code>{deployment_id[:8]}</code>)\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"<code>{logs}</code>\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"🔄 <i>Auto-refreshing dynamically...</i>"
-                    )
+                    latest_logs = await deployment_engine.get_build_logs(deployment_id, limit=50)
                 else:
-                    logs = await deployment_engine.get_runtime_logs(deployment_id, limit=50)
-                    full_text = (
-                        f"🚀 <b>ᴅᴇᴘʟᴏʏ ʟᴏɢs</b> (ID: <code>{deployment_id[:8]}</code>)\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"<code>{logs}</code>\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"🔄 <i>Auto-refreshing dynamically...</i>"
-                    )
-                    
-                if len(full_text) > 4000:
-                    full_text = full_text[-4000:]
-                    
+                    latest_logs = await deployment_engine.get_runtime_logs(deployment_id, limit=50)
+
+                full_text = render_terminal_view(
+                    fresh_dep, log_type, latest_logs, is_live=True, tick=tick, max_ticks=max_ticks
+                )
                 try:
                     await client.edit_message_text(
                         chat_id=chat_id,
                         message_id=message_id,
                         text=full_text,
-                        reply_markup=my_bot_keyboard(True, deployment_id)
+                        reply_markup=terminal_keyboard(deployment_id, log_type, is_live=True),
                     )
                 except Exception as e:
                     if "MESSAGE_NOT_MODIFIED" in str(e) or "not modified" in str(e).lower():
                         continue
                     break
+
+            # Mark stream as paused when auto-refresh cycle completes
+            fresh_dep = await database.get_deployment(deployment_id) or dep
+            if not latest_logs:
+                latest_logs = (
+                    await deployment_engine.get_build_logs(deployment_id, limit=50)
+                    if log_type == "build"
+                    else await deployment_engine.get_runtime_logs(deployment_id, limit=50)
+                )
+            paused_text = render_terminal_view(fresh_dep, log_type, latest_logs, is_live=False)
+            try:
+                await client.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=paused_text,
+                    reply_markup=terminal_keyboard(deployment_id, log_type, is_live=False),
+                )
+            except Exception:
+                pass
         except asyncio.CancelledError:
             pass
         finally:
@@ -502,28 +568,56 @@ async def start_auto_refresh(client, chat_id, message_id, deployment_id, log_typ
     ACTIVE_REFRESHES[key] = task
 
 
+async def cb_pause_logs(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    dep = await get_deployment_from_callback(query, user_id)
+    if not dep:
+        await query.answer("No active deployment")
+        return
+    key = (query.message.chat.id, query.message.id)
+    task = ACTIVE_REFRESHES.pop(key, None)
+    if task:
+        try:
+            task.cancel()
+        except Exception:
+            pass
+    _, log_type = ACTIVE_LOG_META.get(key, (dep["deployment_id"], "build"))
+    if "ᴅᴇᴘʟᴏʏ ᴛᴇʀᴍɪɴᴀʟ" in (query.message.text or ""):
+        log_type = "runtime"
+    logs = (
+        await deployment_engine.get_build_logs(dep["deployment_id"], limit=50)
+        if log_type == "build"
+        else await deployment_engine.get_runtime_logs(dep["deployment_id"], limit=50)
+    )
+    full_text = render_terminal_view(dep, log_type, logs, is_live=False)
+    await query.answer("⏸ Live stream paused")
+    try:
+        await query.message.edit_text(
+            full_text,
+            reply_markup=terminal_keyboard(dep["deployment_id"], log_type, is_live=False),
+        )
+    except Exception:
+        pass
+
+
 async def cb_live_terminal(client: Client, query: CallbackQuery):
     user_id = query.from_user.id
     dep = await get_deployment_from_callback(query, user_id)
     if not dep:
         await query.answer("No active deployment")
         return
-    await query.answer("Fetching build logs...")
+    await query.answer("⚡ Connecting to build terminal...")
     logs = await deployment_engine.get_build_logs(dep["deployment_id"], limit=50)
-    full_text = (
-        f"🛠 <b>ʙᴜɪʟᴅ ʟᴏɢs</b> (ID: <code>{dep['deployment_id'][:8]}</code>)\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"<code>{logs}</code>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔄 <i>Auto-refreshing dynamically...</i>"
-    )
-    if len(full_text) > 4000:
-        full_text = full_text[-4000:]
-    await query.message.edit_text(
-        full_text,
-        reply_markup=my_bot_keyboard(True, dep["deployment_id"]),
-    )
-    await start_auto_refresh(client, query.message.chat.id, query.message.id, dep["deployment_id"], "build")
+    full_text = render_terminal_view(dep, "build", logs, is_live=True, tick=0, max_ticks=15)
+    try:
+        await query.message.edit_text(
+            full_text,
+            reply_markup=terminal_keyboard(dep["deployment_id"], "build", is_live=True),
+        )
+    except Exception as e:
+        if "MESSAGE_NOT_MODIFIED" not in str(e) and "not modified" not in str(e).lower():
+            raise
+    await start_auto_refresh(client, query.message.chat.id, query.message.id, dep, "build")
 
 
 async def cb_runtime_logs(client: Client, query: CallbackQuery):
@@ -532,19 +626,18 @@ async def cb_runtime_logs(client: Client, query: CallbackQuery):
     if not dep:
         await query.answer("No active deployment")
         return
-    await query.answer("Fetching deploy logs...")
+    await query.answer("⚡ Connecting to deploy terminal...")
     logs = await deployment_engine.get_runtime_logs(dep["deployment_id"], limit=50)
-    full_text = (
-        f"🚀 <b>ᴅᴇᴘʟᴏʏ ʟᴏɢs</b> (ID: <code>{dep['deployment_id'][:8]}</code>)\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"<code>{logs}</code>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔄 <i>Auto-refreshing dynamically...</i>"
-    )
-    if len(full_text) > 4000:
-        full_text = full_text[-4000:]
-    await query.message.edit_text(full_text, reply_markup=my_bot_keyboard(True, dep["deployment_id"]))
-    await start_auto_refresh(client, query.message.chat.id, query.message.id, dep["deployment_id"], "runtime")
+    full_text = render_terminal_view(dep, "runtime", logs, is_live=True, tick=0, max_ticks=15)
+    try:
+        await query.message.edit_text(
+            full_text,
+            reply_markup=terminal_keyboard(dep["deployment_id"], "runtime", is_live=True),
+        )
+    except Exception as e:
+        if "MESSAGE_NOT_MODIFIED" not in str(e) and "not modified" not in str(e).lower():
+            raise
+    await start_auto_refresh(client, query.message.chat.id, query.message.id, dep, "runtime")
 
 
 

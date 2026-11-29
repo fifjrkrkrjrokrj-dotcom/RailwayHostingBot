@@ -731,6 +731,24 @@ class DeploymentEngine:
     async def get_deployment_logs(self, deployment_id: str) -> str:
         return await self.get_runtime_logs(deployment_id)
 
+    def _format_railway_logs(self, logs: list, fallback_terminal: Optional[TerminalBuffer] = None, empty_msg: str = "No logs available yet.") -> str:
+        if not logs:
+            if fallback_terminal and fallback_terminal.lines:
+                return fallback_terminal.get_recent(50)
+            return empty_msg
+        lines = []
+        for entry in logs:
+            raw_ts = str(entry.get("timestamp") or "")
+            ts = raw_ts[11:19] if "T" in raw_ts and len(raw_ts) >= 19 else raw_ts[:8]
+            sev = str(entry.get("severity") or "").lower()
+            icon = "✖" if sev in ("error", "err", "fatal", "critical") else ("⚠" if sev in ("warn", "warning") else "▸")
+            msg = str(entry.get("message") or "").rstrip()
+            if ts:
+                lines.append(f"[{ts}] {icon} {msg}")
+            else:
+                lines.append(f"{icon} {msg}")
+        return "\n".join(lines) if lines else empty_msg
+
     async def get_build_logs(self, deployment_id: str, limit: int = 100) -> str:
         dep = await database.get_deployment(deployment_id)
         if not dep:
@@ -738,9 +756,8 @@ class DeploymentEngine:
         client = RailwayClient(dep["railway_token"])
         try:
             logs = await client.get_build_logs(dep["railway_deployment_id"], limit)
-            if not logs:
-                return "No build logs available yet."
-            return "\n".join(f"[{log.get('timestamp', '')}] {log.get('message', '')}" for log in logs)
+            terminal = self._terminals.get(deployment_id)
+            return self._format_railway_logs(logs, fallback_terminal=terminal, empty_msg="No build logs available yet.")
         except Exception as e:
             return f"Error fetching build logs: {str(e)}"
         finally:
@@ -753,9 +770,7 @@ class DeploymentEngine:
         client = RailwayClient(dep["railway_token"])
         try:
             logs = await client.get_runtime_logs(dep["railway_deployment_id"], limit)
-            if not logs:
-                return "No application logs available yet."
-            return "\n".join(f"[{log.get('timestamp', '')}] {log.get('message', '')}" for log in logs)
+            return self._format_railway_logs(logs, empty_msg="No application logs available yet.")
         except Exception as e:
             return f"Error fetching runtime logs: {str(e)}"
         finally:

@@ -64,6 +64,25 @@ def my_bot_keyboard(has_deployment: bool = False, deployment_id: str = None) -> 
     return InlineKeyboardMarkup(buttons)
 
 
+def terminal_keyboard(deployment_id: str, log_type: str = "build", is_live: bool = True) -> InlineKeyboardMarkup:
+    suffix = f"_{deployment_id}" if deployment_id else ""
+    current_cb = f"live_terminal{suffix}" if log_type == "build" else f"runtime_logs{suffix}"
+    switch_label = "🚀 Deploy Logs" if log_type == "build" else "🛠 Build Logs"
+    switch_cb = f"runtime_logs{suffix}" if log_type == "build" else f"live_terminal{suffix}"
+    live_btn = (
+        btn("⏸ Pause Live", f"pause_logs{suffix}")
+        if is_live
+        else btn("▶ Resume Live", current_cb)
+    )
+    buttons = [
+        [btn("🔄 Refresh", current_cb), btn(switch_label, switch_cb)],
+        [live_btn, btn("📥 Download Logs", f"download_logs{suffix}")],
+        [btn("📊 Stats", f"runtime_stats{suffix}"), btn("🔄 Restart Bot", f"restart_bot{suffix}")],
+        [btn("◀ Back to Dashboard", f"my_bot{suffix}")],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
 def variable_keyboard(deployment_id: str = None) -> InlineKeyboardMarkup:
     suffix = f"_{deployment_id}" if deployment_id else ""
     buttons = [
