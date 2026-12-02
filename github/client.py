@@ -118,6 +118,27 @@ class GitHubClient:
             logger.error(f"Failed to get file content: {e}")
             return None
 
+    async def get_latest_commit_sha(self, owner: str, repo: str, branch: Optional[str] = None) -> Optional[str]:
+        await self.ensure_session()
+        target_branch = branch
+        if not target_branch:
+            info = await self.get_repo_info(owner, repo)
+            if info and isinstance(info, dict) and info.get("default_branch"):
+                target_branch = info["default_branch"]
+            else:
+                target_branch = "HEAD"
+        url = f"https://api.github.com/repos/{owner}/{repo}/commits/{target_branch}"
+        try:
+            async with self.session.get(url, timeout=_DEFAULT_TIMEOUT) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return data.get("sha")
+                logger.warning(f"Failed to fetch latest commit for {owner}/{repo}@{target_branch}: HTTP {resp.status}")
+                return None
+        except Exception as e:
+            logger.error(f"Error fetching latest commit SHA for {owner}/{repo}: {e}")
+            return None
+
     async def _resolve_branch(self, owner: str, repo: str, branch: Optional[str], info: dict) -> str:
         if branch:
             return branch

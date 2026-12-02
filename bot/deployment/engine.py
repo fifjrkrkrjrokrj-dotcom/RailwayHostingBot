@@ -490,13 +490,28 @@ class DeploymentEngine:
         if not dep:
             return None
         terminal = self.get_terminal(deployment_id)
-        terminal.add_line("triggering repository update & redeploy...")
+        terminal.add_line("checking repository for latest commit...")
+
+        commit_sha = None
+        repo_url = dep.get("repo_url", "")
+        if repo_url and repo_url != "ZIP Upload":
+            parsed = github_client.parse_github_url(repo_url)
+            if parsed:
+                commit_sha = await github_client.get_latest_commit_sha(
+                    parsed["owner"], parsed["repo"], parsed["branch"]
+                )
+                if commit_sha:
+                    terminal.add_line(f"latest commit found: {commit_sha[:7]}")
+                else:
+                    terminal.add_line("could not fetch commit sha, triggering standard redeploy...")
 
         # Try original token first
         original_token = dep["railway_token"]
         client = RailwayClient(original_token)
         try:
-            new_dep_id = await client.create_deployment(dep["service_id"], dep["environment_id"])
+            new_dep_id = await client.create_deployment(
+                dep["service_id"], dep["environment_id"], commit_sha=commit_sha
+            )
             if new_dep_id:
                 await database.update_deployment(deployment_id, {
                     "status": "deploying",
@@ -523,7 +538,9 @@ class DeploymentEngine:
             return None
         client = RailwayClient(dep["railway_token"])
         try:
-            new_dep_id = await client.create_deployment(dep["service_id"], dep["environment_id"])
+            new_dep_id = await client.create_deployment(
+                dep["service_id"], dep["environment_id"], commit_sha=commit_sha
+            )
             if new_dep_id:
                 await database.update_deployment(deployment_id, {
                     "status": "deploying",
@@ -545,11 +562,43 @@ class DeploymentEngine:
             return False
         terminal = self.get_terminal(deployment_id)
 
-        client = RailwayClient(dep["railway_token"])
+        project_id = dep.get("project_id")
+        railway_dep_id = dep.get("railway_deployment_id")
+        primary_token = dep.get("railway_token")
+        deleted_on_railway = False
+
+        if primary_token and project_id:
+            client = RailwayClient(primary_token)
+            try:
+                if railway_dep_id:
+                    await client.delete_deployment(railway_dep_id)
+                deleted_on_railway = await client.delete_project(project_id)
+            except Exception as e:
+                logger.error(f"Delete error on primary token: {e}")
+            finally:
+                await client.close()
+
+        # Fallback: if primary token failed, try deleting project across other active tokens
+        if not deleted_on_railway and project_id:
+            all_tokens = await database.get_all_tokens()
+            for tdoc in all_tokens:
+                tok = tdoc.get("token")
+                if not tok or tok == primary_token or not tdoc.get("is_active"):
+                    continue
+                alt_client = RailwayClient(tok)
+                try:
+                    if await alt_client.delete_project(project_id):
+                        deleted_on_railway = True
+                        break
+                except Exception:
+                    pass
+                finally:
+                    await alt_client.close()
+
         try:
-            await client.delete_project(dep["project_id"])
             await database.delete_deployment(deployment_id)
-            await token_manager.release_token(dep["railway_token"])
+            if primary_token:
+                await token_manager.release_token(primary_token)
 
             # Clean up saved zip backup
             try:
@@ -560,12 +609,11 @@ class DeploymentEngine:
                 logger.error(f"Failed to delete zip backup: {zip_del_err}")
 
             terminal.add_line("deployment deleted")
-            return True
+            self._terminals.pop(deployment_id, None)
+            return deleted_on_railway
         except Exception as e:
-            logger.error(f"Delete error: {e}")
+            logger.error(f"Delete DB cleanup error: {e}")
             return False
-        finally:
-            await client.close()
 
     async def migrate_deployment(self, deployment_id: str, new_token: str = None) -> bool:
         dep = await database.get_deployment(deployment_id)

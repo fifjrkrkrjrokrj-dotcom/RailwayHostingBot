@@ -43,7 +43,7 @@ def validate_railway_token(token: str) -> bool:
         return False
     token = token.strip()
     uuid_pattern = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$', re.I)
-    prefixed_pattern = re.compile(r'^(?:rw|rway|railway)_[A-Za-z0-9_\-]{10,}$')
+    prefixed_pattern = re.compile(r'^(?:rlwy|rw|rway|railway)_[A-Za-z0-9_\-]{10,}$')
     general_pattern = re.compile(r'^[A-Za-z0-9_\-\.]{16,256}$')
     return bool(uuid_pattern.match(token) or prefixed_pattern.match(token) or general_pattern.match(token))
 

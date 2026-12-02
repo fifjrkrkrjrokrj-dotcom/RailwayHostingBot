@@ -239,7 +239,22 @@ class RailwayClient:
             logger.error(f"Failed to create service: {e}")
             return None
 
-    async def create_deployment(self, service_id: str, environment_id: str) -> Optional[str]:
+    async def create_deployment(self, service_id: str, environment_id: str, commit_sha: Optional[str] = None) -> Optional[str]:
+        if commit_sha:
+            query = """
+            mutation CreateDeploymentWithCommit($serviceId: String!, $environmentId: String!, $commitSha: String!) {
+                serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId, commitSha: $commitSha)
+            }
+            """
+            variables = {"serviceId": service_id, "environmentId": environment_id, "commitSha": commit_sha}
+            try:
+                res = await self._query(query, variables)
+                dep_id = res.get("serviceInstanceDeployV2")
+                if dep_id:
+                    return dep_id
+            except Exception as e:
+                logger.warning(f"Deployment mutation 'serviceInstanceDeployV2' with commitSha failed: {str(e)[:120]}")
+
         for field in ("serviceInstanceDeployV2", "serviceInstanceDeploy"):
             query = f"""
             mutation CreateDeployment($serviceId: String!, $environmentId: String!) {{
@@ -456,20 +471,20 @@ class RailwayClient:
             return False
 
     async def delete_deployment(self, deployment_id: str) -> bool:
-        query = """
-        mutation DeleteDeployment($id: String!) {
-            deploymentDelete(id: $id) {
-                id
-            }
-        }
-        """
-        variables = {"id": deployment_id}
-        try:
-            await self._query(query, variables)
-            return True
-        except Exception as e:
-            logger.error(f"Failed to delete deployment: {e}")
-            return False
+        for field in ("deploymentRemove", "deploymentStop"):
+            query = f"""
+            mutation StopOrRemoveDeployment($id: String!) {{
+                {field}(id: $id)
+            }}
+            """
+            variables = {"id": deployment_id}
+            try:
+                res = await self._query(query, variables)
+                if res.get(field):
+                    return True
+            except Exception as e:
+                logger.warning(f"Deployment mutation '{field}' failed for {deployment_id}: {e}")
+        return False
 
     async def get_environment_variables(self, project_id: str, environment_id: str) -> list:
         query = """

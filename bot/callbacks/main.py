@@ -1479,8 +1479,15 @@ async def cb_confirm(client: Client, query: CallbackQuery):
         await query.answer("Deleting bot...")
         dep = await get_deployment_from_callback(query, user_id)
         if dep:
-            await deployment_engine.delete_deployment(dep["deployment_id"])
-            await query.message.edit_text("<b>✅ Bot deleted permanently</b>", reply_markup=my_bot_keyboard(False))
+            deleted_on_railway = await deployment_engine.delete_deployment(dep["deployment_id"])
+            if deleted_on_railway:
+                await query.message.edit_text("<b>✅ Bot deleted permanently from Railway & Dashboard</b>", reply_markup=my_bot_keyboard(False))
+            else:
+                await query.message.edit_text(
+                    "<b>⚠ Bot removed from Dashboard, but Railway project deletion could not be confirmed.</b>\n"
+                    "<i>If it still runs, check Railway token permissions or run Cleanup Workshops.</i>",
+                    reply_markup=my_bot_keyboard(False),
+                )
     elif action.startswith("restart"):
         await query.answer("Restarting bot...")
         dep = await get_deployment_from_callback(query, user_id)
