@@ -297,6 +297,7 @@ class RailwayClient:
                 createdAt
                 staticUrl
                 canRedeploy
+                meta
             }
         }
         """

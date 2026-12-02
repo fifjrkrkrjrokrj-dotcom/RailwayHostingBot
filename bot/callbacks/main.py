@@ -2040,8 +2040,31 @@ async def cb_redeploy(client: Client, query: CallbackQuery):
         await query.answer("❌ This bot was deployed via ZIP. You cannot check repository updates for ZIP uploads. Use restart or upload a new ZIP.", show_alert=True)
         return
 
-    await query.message.edit_text("<b>🔄 Checking for repository updates...</b>")
-    await query.answer("Triggering redeploy...")
+    await query.message.edit_text("<b>🔄 Checking GitHub repository for updates...</b>")
+    update_info = await deployment_engine.check_repo_update(dep["deployment_id"])
+    if not update_info.get("ok"):
+        await query.answer("Update check failed", show_alert=True)
+        await query.message.edit_text(
+            f"<b>❌ Failed to check repository updates:</b>\n<code>{update_info.get('error', 'Unknown error')}</code>",
+            reply_markup=my_bot_keyboard(True, dep["deployment_id"]),
+        )
+        return
+
+    latest_sha = update_info.get("latest_sha", "")
+    current_sha = update_info.get("current_sha")
+    if not update_info.get("has_update"):
+        await query.answer("✅ Repository is already up to date!", show_alert=True)
+        await query.message.edit_text(
+            f"<b>✅ Repository is already up to date!</b>\n\n"
+            f"<b>📦 Current Commit:</b> <code>{latest_sha[:7]}</code>\n"
+            f"<i>No new updates found on GitHub. Redeployment skipped.</i>",
+            reply_markup=my_bot_keyboard(True, dep["deployment_id"]),
+        )
+        return
+
+    await query.answer("🚀 New update found! Triggering redeploy...")
+    diff_info = f"<code>{current_sha[:7]}</code> ➔ <code>{latest_sha[:7]}</code>" if current_sha else f"<code>{latest_sha[:7]}</code>"
+    await query.message.edit_text(f"<b>🚀 New update found ({diff_info})!</b>\n<i>Triggering redeployment on Railway...</i>")
 
     new_dep_id = await deployment_engine.redeploy_deployment(dep["deployment_id"])
     if new_dep_id:

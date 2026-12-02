@@ -176,7 +176,10 @@ class DeploymentEngine:
                 else:
                     dep_url = f"https://{project_id}.up.railway.app"
 
-                dep_id = await client.create_deployment(service_id, env_id)
+                initial_sha = await github_client.get_latest_commit_sha(
+                    parsed["owner"], parsed["repo"], parsed["branch"]
+                )
+                dep_id = await client.create_deployment(service_id, env_id, commit_sha=initial_sha)
                 if not dep_id:
                     raise Exception("Deployment creation failed on Railway API")
 
@@ -192,6 +195,7 @@ class DeploymentEngine:
                     "railway_deployment_id": dep_id,
                     "railway_token": token_doc["token"],
                     "repo_url": repo_url,
+                    "last_commit_sha": initial_sha,
                     "framework": scan_result["framework"],
                     "startup_file": scan_result["startup_file"],
                     "status": "deploying",
@@ -485,6 +489,45 @@ class DeploymentEngine:
         finally:
             await client.close()
 
+    async def check_repo_update(self, deployment_id: str) -> dict:
+        dep = await database.get_deployment(deployment_id)
+        if not dep:
+            return {"ok": False, "error": "Deployment not found"}
+        repo_url = dep.get("repo_url", "")
+        if not repo_url or repo_url == "ZIP Upload":
+            return {"ok": False, "error": "Not a GitHub deployment"}
+        parsed = github_client.parse_github_url(repo_url)
+        if not parsed:
+            return {"ok": False, "error": "Invalid GitHub URL"}
+
+        latest_sha = await github_client.get_latest_commit_sha(
+            parsed["owner"], parsed["repo"], parsed["branch"]
+        )
+        if not latest_sha:
+            return {"ok": False, "error": "Could not fetch latest commit from GitHub"}
+
+        current_sha = dep.get("last_commit_sha")
+        if not current_sha and dep.get("railway_deployment_id") and dep.get("railway_token"):
+            client = RailwayClient(dep["railway_token"])
+            try:
+                res = await client.get_deployment(dep["railway_deployment_id"])
+                meta = (res or {}).get("deployment", {}).get("meta") or {}
+                if isinstance(meta, dict) and meta.get("commitHash"):
+                    current_sha = meta["commitHash"]
+                    await database.update_deployment(deployment_id, {"last_commit_sha": current_sha})
+            except Exception as e:
+                logger.warning(f"Failed to read commitHash from Railway meta: {e}")
+            finally:
+                await client.close()
+
+        has_update = (current_sha != latest_sha) if current_sha else True
+        return {
+            "ok": True,
+            "has_update": has_update,
+            "current_sha": current_sha,
+            "latest_sha": latest_sha,
+        }
+
     async def redeploy_deployment(self, deployment_id: str) -> Optional[str]:
         dep = await database.get_deployment(deployment_id)
         if not dep:
@@ -513,10 +556,13 @@ class DeploymentEngine:
                 dep["service_id"], dep["environment_id"], commit_sha=commit_sha
             )
             if new_dep_id:
-                await database.update_deployment(deployment_id, {
+                update_fields = {
                     "status": "deploying",
                     "railway_deployment_id": new_dep_id,
-                })
+                }
+                if commit_sha:
+                    update_fields["last_commit_sha"] = commit_sha
+                await database.update_deployment(deployment_id, update_fields)
                 terminal.add_line(f"new deployment triggered: {new_dep_id[:8]}...")
                 terminal.add_line("building repository updates...")
                 await client.close()
@@ -542,10 +588,13 @@ class DeploymentEngine:
                 dep["service_id"], dep["environment_id"], commit_sha=commit_sha
             )
             if new_dep_id:
-                await database.update_deployment(deployment_id, {
+                update_fields = {
                     "status": "deploying",
                     "railway_deployment_id": new_dep_id,
-                })
+                }
+                if commit_sha:
+                    update_fields["last_commit_sha"] = commit_sha
+                await database.update_deployment(deployment_id, update_fields)
                 terminal.add_line(f"redeploy on new token: {new_dep_id[:8]}...")
                 await client.close()
                 return new_dep_id
