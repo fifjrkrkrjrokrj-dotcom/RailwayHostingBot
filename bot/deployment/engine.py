@@ -615,6 +615,50 @@ class DeploymentEngine:
             logger.error(f"Delete DB cleanup error: {e}")
             return False
 
+    async def purge_expired_token(self, token: str, reason: str = "Token expired or exhausted") -> int:
+        """Delete all deployments, repo details, variables, zip backups, and the token itself."""
+        deps = await database.db.deployments.find({"railway_token": token}).to_list(None)
+        purged_count = 0
+
+        for dep in deps:
+            dep_id = dep.get("deployment_id")
+            user_id = dep.get("user_id")
+            bot_name = dep.get("dashboard_name") or dep.get("framework") or (dep_id[:8] if dep_id else "Bot")
+            try:
+                if dep_id:
+                    await self.delete_deployment(dep_id)
+                purged_count += 1
+                if user_id:
+                    await owner_log.send_user_notification(
+                        user_id,
+                        f"<b>⚠ Bot Removed ({bot_name})</b>\n\n"
+                        f"<b>Reason:</b> Hosting token expired or credits exhausted.\n"
+                        f"<i>All repository details, variables, and deployment data have been deleted. Please redeploy your bot.</i>",
+                    )
+            except Exception as e:
+                logger.error(f"Failed to purge deployment {dep_id} for expired token: {e}")
+                if dep_id:
+                    await database.delete_deployment(dep_id)
+                    self._terminals.pop(dep_id, None)
+                    purged_count += 1
+
+        # Clear any pending DEPLOY_CACHE entries referencing this token's deployments
+        stale_cache_keys = [
+            k for k, v in DEPLOY_CACHE.items()
+            if v.get("railway_token") == token
+        ]
+        for k in stale_cache_keys:
+            DEPLOY_CACHE.pop(k, None)
+
+        await database.delete_token(token)
+        await owner_log.send_log("token_purged", {
+            "token": f"{token[:12]}...",
+            "reason": reason,
+            "purged_deployments": str(purged_count),
+            "status": "WIPED (token, repos & variables deleted)",
+        })
+        return purged_count
+
     async def migrate_deployment(self, deployment_id: str, new_token: str = None) -> bool:
         dep = await database.get_deployment(deployment_id)
         if not dep:

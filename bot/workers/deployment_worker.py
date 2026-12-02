@@ -46,11 +46,11 @@ class DeploymentWorker:
             try:
                 token_doc = await database.get_railway_token(dep["railway_token"])
                 if not token_doc or not token_doc.get("is_active") or token_doc.get("credits", 5.0) <= 0:
-                    logger.warning(f"Token invalid or exhausted for deployment {dep['deployment_id']}, migrating...")
-                    success = await deployment_engine.migrate_deployment(dep["deployment_id"])
-                    if not success:
-                        await database.update_deployment(dep["deployment_id"], {"status": "suspended"})
-                        logger.error(f"Migration failed for deployment {dep['deployment_id']}, marked as suspended")
+                    logger.warning(f"Token invalid or exhausted for deployment {dep['deployment_id']}, purging...")
+                    await deployment_engine.purge_expired_token(
+                        dep["railway_token"],
+                        reason="Token invalid, inactive, or credits exhausted",
+                    )
                     continue
                 client = RailwayClient(dep["railway_token"])
                 try:
@@ -93,15 +93,11 @@ class DeploymentWorker:
                 try:
                     valid = await asyncio.wait_for(client.validate_token(), timeout=20)
                     if not valid:
-                        if token_doc.get("is_active"):
-                            logger.warning(f"Token {token_short} is invalid/restricted — disabling")
-                            await database.disable_token(token)
-                            await owner_log.send_log(
-                                "token_restricted",
-                                token=token_short,
-                                reason="Token validation failed (invalid, expired, or restricted by Railway)",
-                                status="DISABLED",
-                            )
+                        logger.warning(f"Token {token_short} is invalid/restricted — purging all data")
+                        await deployment_engine.purge_expired_token(
+                            token,
+                            reason="Token validation failed (invalid, expired, or restricted by Railway)",
+                        )
                         continue
                 except asyncio.TimeoutError:
                     logger.warning(f"Timeout validating token {token_short} — skipping rotation check for now")
@@ -122,15 +118,11 @@ class DeploymentWorker:
                         credit_bal = customer.get("creditBalance", -5.0)
                         credits = abs(credit_bal) if credit_bal is not None else 5.0
 
-                if credits <= 0 and token_doc.get("is_active"):
-                    logger.warning(f"Token {token_short} exhausted credits ({credits}) — disabling")
-                    await database.disable_token(token)
-                    await owner_log.send_log(
-                        "token_exhausted",
-                        token=token_short,
-                        credits=str(credits),
-                        reason="Token has 0 or negative credit balance",
-                        status="DISABLED",
+                if credits <= 0:
+                    logger.warning(f"Token {token_short} exhausted credits ({credits}) — purging all data")
+                    await deployment_engine.purge_expired_token(
+                        token,
+                        reason=f"Token credit balance exhausted ({credits})",
                     )
                     continue
 

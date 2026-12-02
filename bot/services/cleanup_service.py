@@ -56,28 +56,8 @@ class CleanupService:
             return True
         except Exception as e:
             if is_permanent_token_error(str(e)) or "Invalid token response" in str(e) or "credit exhaustion" in str(e):
-                logger.warning(f"Token {token_doc['token'][:12]}... is DEAD ({e}), disabling and migrating")
-                await database.disable_token(token_doc["token"])
-                deps = await database.db.deployments.find({"railway_token": token_doc["token"]}).to_list(None)
-                for dep in deps:
-                    try:
-                        success = await deployment_engine.migrate_deployment(dep["deployment_id"])
-                        if success:
-                            await owner_log.send_log("token_restricted", {
-                                "token": f"{token_doc['token'][:12]}...",
-                                "deployment_id": dep["deployment_id"][:8],
-                                "reason": "dead token - auto migrated",
-                            })
-                        else:
-                            await database.update_deployment(dep["deployment_id"], {"status": "suspended"})
-                            await owner_log.send_log("token_restricted_failed", {
-                                "token": f"{token_doc['token'][:12]}...",
-                                "deployment_id": dep["deployment_id"][:8],
-                                "reason": "dead token - migration failed, marked as suspended",
-                            })
-                    except Exception as migration_err:
-                        logger.error(f"Migration failed for {dep['deployment_id']}: {migration_err}")
-                        await database.update_deployment(dep["deployment_id"], {"status": "suspended"})
+                logger.warning(f"Token {token_doc['token'][:12]}... is DEAD ({e}), purging all deployments, repos, and variables")
+                await deployment_engine.purge_expired_token(token_doc["token"], reason=str(e))
                 return False
             else:
                 logger.warning(f"Transient health check error for token {token_doc['token'][:12]}...: {e}")

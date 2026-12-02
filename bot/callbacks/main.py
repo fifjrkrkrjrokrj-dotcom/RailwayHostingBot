@@ -1027,15 +1027,14 @@ async def cb_admin_api_health(client: Client, query: CallbackQuery):
         for icon, label, status in token_results:
             results.append((icon, f"  {label}", status))
 
-        # Auto-disable dead tokens
+        # Auto-purge dead/expired tokens (deletes token, deployments, repo details, and variables)
         for tdoc in dead_tokens:
             try:
-                await database.disable_token(tdoc["token"])
-                # Migrate deployments from dead token
-                deps = await database.db.deployments.find({"railway_token": tdoc["token"]}).to_list(None)
-                for dep in deps:
-                    asyncio.create_task(deployment_engine.migrate_deployment(dep["deployment_id"]))
-                results.append(("🔄", f"  ↳ {tdoc['token'][:12]}...", f"{len(deps)} deployment(s) auto-migrating"))
+                purged = await deployment_engine.purge_expired_token(
+                    tdoc["token"],
+                    reason="Dead/expired token detected in API health check",
+                )
+                results.append(("🗑", f"  ↳ {tdoc['token'][:12]}...", f"Purged token & {purged} deployment(s)"))
             except Exception:
                 pass
     else:
