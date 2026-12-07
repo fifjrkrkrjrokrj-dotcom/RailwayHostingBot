@@ -890,13 +890,28 @@ class DeploymentEngine:
                 lines.append(f"{icon} {msg}")
         return "\n".join(lines) if lines else empty_msg
 
+    async def _resolve_railway_dep_id(self, dep: dict, client: RailwayClient) -> Optional[str]:
+        rdep_id = dep.get("railway_deployment_id")
+        if isinstance(rdep_id, str) and len(rdep_id) > 10:
+            return rdep_id
+        if dep.get("service_id"):
+            resolved = await client.get_latest_deployment_id(dep["service_id"], retries=1, delay=0.1)
+            if resolved:
+                await database.update_deployment(dep["deployment_id"], {"railway_deployment_id": resolved})
+                return resolved
+        return None
+
     async def get_build_logs(self, deployment_id: str, limit: int = 100) -> str:
         dep = await database.get_deployment(deployment_id)
         if not dep:
             return "Deployment not found"
         client = RailwayClient(dep["railway_token"])
         try:
-            logs = await client.get_build_logs(dep["railway_deployment_id"], limit)
+            rdep_id = await self._resolve_railway_dep_id(dep, client)
+            if not rdep_id:
+                terminal = self._terminals.get(deployment_id)
+                return terminal.get_recent(50) if (terminal and terminal.lines) else "No build logs available yet."
+            logs = await client.get_build_logs(rdep_id, limit)
             terminal = self._terminals.get(deployment_id)
             return self._format_railway_logs(logs, fallback_terminal=terminal, empty_msg="No build logs available yet.")
         except Exception as e:
@@ -910,7 +925,10 @@ class DeploymentEngine:
             return "Deployment not found"
         client = RailwayClient(dep["railway_token"])
         try:
-            logs = await client.get_runtime_logs(dep["railway_deployment_id"], limit)
+            rdep_id = await self._resolve_railway_dep_id(dep, client)
+            if not rdep_id:
+                return "No application logs available yet."
+            logs = await client.get_runtime_logs(rdep_id, limit)
             return self._format_railway_logs(logs, empty_msg="No application logs available yet.")
         except Exception as e:
             return f"Error fetching runtime logs: {str(e)}"

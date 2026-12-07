@@ -239,6 +239,33 @@ class RailwayClient:
             logger.error(f"Failed to create service: {e}")
             return None
 
+    async def get_latest_deployment_id(self, service_id: str, retries: int = 4, delay: float = 1.5) -> Optional[str]:
+        query = """
+        query GetLatestServiceDeployment($serviceId: String!) {
+            service(id: $serviceId) {
+                deployments(last: 1) {
+                    edges {
+                        node {
+                            id
+                        }
+                    }
+                }
+            }
+        }
+        """
+        for _ in range(retries):
+            try:
+                res = await self._query(query, {"serviceId": service_id})
+                edges = ((res.get("service") or {}).get("deployments") or {}).get("edges") or []
+                if edges:
+                    dep_id = (edges[-1].get("node") or {}).get("id")
+                    if isinstance(dep_id, str) and dep_id:
+                        return dep_id
+            except Exception as e:
+                logger.warning(f"Failed to resolve latest deployment ID for service {service_id}: {e}")
+            await asyncio.sleep(delay)
+        return None
+
     async def create_deployment(self, service_id: str, environment_id: str, commit_sha: Optional[str] = None) -> Optional[str]:
         if commit_sha:
             query_v2 = """
@@ -250,8 +277,12 @@ class RailwayClient:
             try:
                 res = await self._query(query_v2, variables_v2)
                 dep_id = res.get("serviceInstanceDeployV2")
-                if dep_id:
+                if isinstance(dep_id, str) and dep_id:
                     return dep_id
+                if dep_id is True:
+                    resolved = await self.get_latest_deployment_id(service_id)
+                    if resolved:
+                        return resolved
             except Exception as e:
                 logger.warning(f"Deployment mutation 'serviceInstanceDeployV2' with commitSha failed: {str(e)[:120]}")
 
@@ -263,39 +294,51 @@ class RailwayClient:
             try:
                 res = await self._query(query_v1, variables_v2)
                 dep_id = res.get("serviceInstanceDeploy")
-                if dep_id:
+                if isinstance(dep_id, str) and dep_id:
                     return dep_id
+                if dep_id is True:
+                    resolved = await self.get_latest_deployment_id(service_id)
+                    if resolved:
+                        return resolved
             except Exception as e:
                 logger.warning(f"Deployment mutation 'serviceInstanceDeploy' with commitSha+latestCommit failed: {str(e)[:120]}")
 
-        # Fallback without explicit commitSha: still prefer latestCommit: true on serviceInstanceDeploy
+        # Fallback without explicit commitSha: prefer serviceInstanceDeployV2 first (returns UUID string),
+        # then serviceInstanceDeploy(latestCommit: true) with UUID resolution.
         try:
-            query_latest = """
-            mutation CreateDeploymentLatest($serviceId: String!, $environmentId: String!) {
-                serviceInstanceDeploy(serviceId: $serviceId, environmentId: $environmentId, latestCommit: true)
+            query_v2_plain = """
+            mutation CreateDeploymentV2($serviceId: String!, $environmentId: String!) {
+                serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId)
             }
             """
-            res = await self._query(query_latest, {"serviceId": service_id, "environmentId": environment_id})
-            dep_id = res.get("serviceInstanceDeploy")
-            if dep_id:
+            res = await self._query(query_v2_plain, {"serviceId": service_id, "environmentId": environment_id})
+            dep_id = res.get("serviceInstanceDeployV2")
+            if isinstance(dep_id, str) and dep_id:
                 return dep_id
         except Exception as e:
-            logger.warning(f"Deployment mutation 'serviceInstanceDeploy(latestCommit: true)' failed: {str(e)[:120]}")
+            logger.warning(f"Deployment mutation 'serviceInstanceDeployV2' failed: {str(e)[:120]}")
 
-        for field in ("serviceInstanceDeployV2", "serviceInstanceDeploy"):
-            query = f"""
-            mutation CreateDeployment($serviceId: String!, $environmentId: String!) {{
-                {field}(serviceId: $serviceId, environmentId: $environmentId)
-            }}
-            """
-            variables = {"serviceId": service_id, "environmentId": environment_id}
+        for query_str, field_name in (
+            (
+                "mutation CreateDeploymentLatest($serviceId: String!, $environmentId: String!) { serviceInstanceDeploy(serviceId: $serviceId, environmentId: $environmentId, latestCommit: true) }",
+                "serviceInstanceDeploy",
+            ),
+            (
+                "mutation CreateDeployment($serviceId: String!, $environmentId: String!) { serviceInstanceDeploy(serviceId: $serviceId, environmentId: $environmentId) }",
+                "serviceInstanceDeploy",
+            ),
+        ):
             try:
-                res = await self._query(query, variables)
-                dep_id = res.get(field)
-                if dep_id:
+                res = await self._query(query_str, {"serviceId": service_id, "environmentId": environment_id})
+                dep_id = res.get(field_name)
+                if isinstance(dep_id, str) and dep_id:
                     return dep_id
+                if dep_id is True:
+                    resolved = await self.get_latest_deployment_id(service_id)
+                    if resolved:
+                        return resolved
             except Exception as e:
-                logger.warning(f"Deployment mutation '{field}' failed: {str(e)[:80]}")
+                logger.warning(f"Deployment mutation '{field_name}' failed: {str(e)[:80]}")
                 continue
         logger.error("All deployment mutations failed")
         return None
