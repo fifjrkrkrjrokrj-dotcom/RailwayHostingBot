@@ -28,6 +28,8 @@ class OwnerLogService:
             "deployment_deleted": "🗑 DEPLOYMENT DELETED",
             "deployment_restarted": "🔄 DEPLOYMENT RESTARTED",
             "token_switched": "🔄 TOKEN SWITCHED",
+            "token_switch_failed": "⚠️ TOKEN SWITCH FAILED",
+            "migration_cleanup": "🧹 OLD API CLEANUP (MIGRATION)",
             "user_banned": "🔨 USER BANNED",
             "payment_completed": "✅ PAYMENT COMPLETED",
             "referral_earned": "🏆 REFERRAL EARNED",

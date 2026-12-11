@@ -41,11 +41,16 @@ async def get_deployment_from_callback(query, user_id: int):
 @Client.on_callback_query()
 async def callback_handler(client: Client, query: CallbackQuery):
     user_id = query.from_user.id
-    data = query.data
+    data = query.data or ""
     msg = query.message
 
     if not (data.startswith("rename_bot") or data.startswith("var_")):
-        await database.update_user(user_id, {"current_state": None})
+        # Must never abort the callback: an unguarded DB write here would kill
+        # every button press if the connection hiccups, while /start still works.
+        try:
+            await database.update_user(user_id, {"current_state": None})
+        except Exception as e:
+            logger.error(f"Failed to reset state for user {user_id}: {e}")
 
     handlers = {
         "main_menu": cb_main_menu,
@@ -563,6 +568,7 @@ async def start_auto_refresh(client, chat_id, message_id, dep: dict, log_type: s
             pass
         finally:
             ACTIVE_REFRESHES.pop(key, None)
+            ACTIVE_LOG_META.pop(key, None)
 
     task = asyncio.create_task(refresh_loop())
     ACTIVE_REFRESHES[key] = task
@@ -1027,14 +1033,17 @@ async def cb_admin_api_health(client: Client, query: CallbackQuery):
         for icon, label, status in token_results:
             results.append((icon, f"  {label}", status))
 
-        # Auto-purge dead/expired tokens (deletes token, deployments, repo details, and variables)
+        # Auto-switch deployments off dead/expired tokens onto healthy tokens
         for tdoc in dead_tokens:
             try:
-                purged = await deployment_engine.purge_expired_token(
+                await database.disable_token(tdoc["token"])
+                switched = await deployment_engine.migrate_deployments_for_token(
                     tdoc["token"],
                     reason="Dead/expired token detected in API health check",
                 )
-                results.append(("🗑", f"  ↳ {tdoc['token'][:12]}...", f"Purged token & {purged} deployment(s)"))
+                results.append(
+                    ("🔄", f"  ↳ {tdoc['token'][:12]}...", f"Auto-switched {len(switched['migrated'])} deployment(s) to healthy tokens")
+                )
             except Exception:
                 pass
     else:

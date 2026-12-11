@@ -25,16 +25,25 @@ class TokenManager:
             raise ValueError("Token already exists")
         return await database.add_railway_token(token, added_by)
 
-    async def get_available_token(self) -> Optional[dict]:
+    async def get_available_token(self, exclude=None) -> Optional[dict]:
+        exclude = set(exclude or [])
         async with self._lock:
-            token_doc = await database.get_available_token()
+            token_doc = await database.get_available_token(exclude=exclude)
             if token_doc:
                 return token_doc
-            return await self._fallback_token()
+            return await self._fallback_token(exclude=exclude)
 
-    async def _fallback_token(self) -> Optional[dict]:
+    async def _fallback_token(self, exclude=None) -> Optional[dict]:
+        exclude = set(exclude or [])
         all_tokens = await database.get_all_tokens()
-        active = [t for t in all_tokens if t.get("is_active") and t.get("credits", 0) > 0 and t.get("current_deployments", 0) < 1]
+        active = [
+            t for t in all_tokens
+            if t.get("token") not in exclude
+            and not t.get("is_restricted")
+            and t.get("is_active")
+            and t.get("credits", 0) > 0
+            and t.get("current_deployments", 0) < 1
+        ]
         if not active:
             return None
         active.sort(key=lambda x: x.get("priority", 0), reverse=True)

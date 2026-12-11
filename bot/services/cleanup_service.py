@@ -56,8 +56,13 @@ class CleanupService:
             return True
         except Exception as e:
             if is_permanent_token_error(str(e)) or "Invalid token response" in str(e) or "credit exhaustion" in str(e):
-                logger.warning(f"Token {token_doc['token'][:12]}... is DEAD ({e}), purging all deployments, repos, and variables")
-                await deployment_engine.purge_expired_token(token_doc["token"], reason=str(e))
+                logger.warning(f"Token {token_doc['token'][:12]}... is DEAD ({e}), disabling & auto-switching deployments")
+                await database.disable_token(token_doc["token"])
+                result = await deployment_engine.migrate_deployments_for_token(token_doc["token"], reason=str(e))
+                logger.info(
+                    f"Token {token_doc['token'][:12]}...: auto-switched {len(result['migrated'])} "
+                    f"deployment(s), {len(result['failed'])} could not be switched"
+                )
                 return False
             else:
                 logger.warning(f"Transient health check error for token {token_doc['token'][:12]}...: {e}")

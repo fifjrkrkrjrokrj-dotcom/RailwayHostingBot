@@ -69,6 +69,8 @@ class TerminalBuffer:
 
 class DeploymentEngine:
     _terminals = {}
+    _no_token_notified = {}  # deployment_id -> last notified epoch
+    NO_TOKEN_NOTIFY_COOLDOWN = 3600  # don't spam the user more than once per hour
 
     def get_terminal(self, deployment_id: str) -> TerminalBuffer:
         if deployment_id not in self._terminals:
@@ -842,10 +844,8 @@ class DeploymentEngine:
             else:
                 dep_url = f"https://{project_id}.up.railway.app"
 
-            try:
-                await old_client.delete_project(dep["project_id"])
-            except Exception as old_err:
-                logger.error(f"Failed to delete old project: {old_err}")
+            # Wipe everything from the OLD API: project + its variables/domains.
+            await self._delete_old_project(old_client, dep, deployment_id)
 
             await token_manager.release_token(old_token)
 
@@ -868,6 +868,111 @@ class DeploymentEngine:
         finally:
             await old_client.close()
             await new_client.close()
+
+    async def _delete_old_project(self, old_client, dep: dict, deployment_id: str):
+        """Delete the old Railway project (project + variables + domains) after migration."""
+        old_project_id = dep.get("project_id")
+        if not old_project_id:
+            return
+        deleted = False
+        for attempt in range(2):
+            try:
+                deleted = await asyncio.wait_for(old_client.delete_project(old_project_id), timeout=20)
+                if deleted:
+                    break
+            except Exception as old_err:
+                logger.error(f"Failed to delete old project (attempt {attempt + 1}) for {deployment_id}: {old_err}")
+                await asyncio.sleep(1)
+        try:
+            await self._send_log(
+                "migration_cleanup",
+                {
+                    "deployment": deployment_id[:8],
+                    "old_project": old_project_id[:12],
+                    "result": "✅ Old API project & variables deleted" if deleted
+                    else "⚠ Old API project could not be deleted (old token likely dead)",
+                },
+            )
+        except Exception as log_err:
+            logger.error(f"Failed to send migration cleanup log: {log_err}")
+
+    async def switch_token(self, deployment_id: str, dead_token: str = None) -> bool:
+        """Auto-switch a single deployment onto a fresh healthy Railway token.
+
+        Picks an available token (never the dead one) and migrates the bot over.
+        Returns True on success; no data is purged.
+        """
+        dep = await database.get_deployment(deployment_id)
+        if not dep:
+            return False
+        dead_token = dead_token or dep.get("railway_token")
+        token_doc = await token_manager.get_available_token(exclude=[dead_token] if dead_token else None)
+        if not token_doc:
+            logger.warning(f"No healthy Railway token available to switch deployment {deployment_id}")
+            # No spare API left — tell the user their bot is safe but waiting.
+            # Rate-limited so the per-minute health checker doesn't spam them.
+            now = time.time()
+            if now - self._no_token_notified.get(deployment_id, 0) >= self.NO_TOKEN_NOTIFY_COOLDOWN:
+                self._no_token_notified[deployment_id] = now
+                try:
+                    await owner_log.send_user_notification(
+                        dep.get("user_id"),
+                        "⚠️ <b>Hosting API Unavailable</b>\n\n"
+                        f"Your bot (ID: <code>{deployment_id[:8]}</code>) could not be switched automatically "
+                        "because no spare Railway hosting API is currently available.\n\n"
+                        "Your data is safe. The system will keep retrying automatically. "
+                        "If this persists, please contact support.",
+                    )
+                except Exception as notify_err:
+                    logger.error(f"Failed to send no-token notification: {notify_err}")
+            return False
+        ok = await self.migrate_deployment(deployment_id, token_doc["token"])
+        if not ok:
+            await token_manager.release_token(token_doc["token"])
+        return ok
+
+    async def migrate_deployments_for_token(self, dead_token: str, reason: str = "") -> dict:
+        """Auto-switch every deployment off a dead token onto healthy tokens.
+
+        Used by the automated health/rotation/cleanup workers so that a Railway
+        account going down no longer takes user bots offline.
+        """
+        deps = await database.db.deployments.find(
+            {
+                "railway_token": dead_token,
+                "status": {"$in": ["running", "deploying", "starting"]},
+            }
+        ).to_list(None)
+
+        migrated, failed = [], []
+        for dep in deps:
+            dep_id = dep.get("deployment_id")
+            if await self.switch_token(dep_id, dead_token=dead_token):
+                migrated.append(dep_id)
+            else:
+                failed.append(dep_id)
+
+        if migrated:
+            await self._send_log(
+                "token_switched",
+                {
+                    "token": f"{dead_token[:12]}...",
+                    "reason": reason or "Hosting token dead",
+                    "switched": str(len(migrated)),
+                    "deployments": ", ".join(d[:8] for d in migrated),
+                },
+            )
+        if failed:
+            await self._send_log(
+                "token_switch_failed",
+                {
+                    "token": f"{dead_token[:12]}...",
+                    "reason": reason or "Hosting token dead",
+                    "failed": ", ".join(d[:8] for d in failed),
+                    "note": "No healthy token available or migration failed — add more Railway tokens!",
+                },
+            )
+        return {"total": len(deps), "migrated": migrated, "failed": failed}
 
     async def get_deployment_logs(self, deployment_id: str) -> str:
         return await self.get_runtime_logs(deployment_id)

@@ -16,10 +16,12 @@ active_connections: dict = {}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Reuse the client created by the bot (connect is idempotent). The API
+    # server must NOT close the shared client on shutdown, otherwise the bot's
+    # ongoing operations would lose their database connection.
     await database.connect()
     logger.info("API server started")
     yield
-    await database.close()
     logger.info("API server stopped")
 
 

@@ -8,10 +8,37 @@ class Database:
         self.db = None
 
     async def connect(self):
-        self.client = AsyncIOMotorClient(settings.MONGO_URI)
+        # Idempotent: the bot and the API server share one client. Without this
+        # guard the API server's lifespan would create a second, leaked client.
+        if self.db is not None:
+            return
+        self.client = AsyncIOMotorClient(
+            settings.MONGO_URI,
+            serverSelectionTimeoutMS=30000,
+            connectTimeoutMS=20000,
+            socketTimeoutMS=60000,
+            retryWrites=True,
+            maxPoolSize=50,
+        )
         self.db = self.client[settings.MONGO_DB]
         await self._create_indexes()
         await self.reset_current_deployments()
+
+    async def ping(self):
+        if self.db is None:
+            return False
+        await self.db.command("ping")
+        return True
+
+    async def reconnect(self):
+        try:
+            if self.client:
+                self.client.close()
+        except Exception:
+            pass
+        self.client = None
+        self.db = None
+        await self.connect()
 
     async def _create_indexes(self):
         await self.db.users.create_index("user_id", unique=True)
@@ -119,13 +146,16 @@ class Database:
     async def get_railway_token(self, token: str):
         return await self.db.railway_tokens.find_one({"token": token})
 
-    async def get_available_token(self):
+    async def get_available_token(self, exclude=None):
+        query = {
+            "is_active": True, "is_available": True, "is_restricted": {"$ne": True},
+            "credits": {"$gt": 0},
+            "$expr": {"$lt": ["$current_deployments", "$max_deployments"]},
+        }
+        if exclude:
+            query["token"] = {"$nin": list(exclude)}
         return await self.db.railway_tokens.find_one_and_update(
-            {
-                "is_active": True, "is_available": True, "is_restricted": {"$ne": True},
-                "credits": {"$gt": 0},
-                "$expr": {"$lt": ["$current_deployments", "$max_deployments"]},
-            },
+            query,
             {"$inc": {"current_deployments": 1}},
             sort=[("priority", -1), ("credits", -1)],
         )

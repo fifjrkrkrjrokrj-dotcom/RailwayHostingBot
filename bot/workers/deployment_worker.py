@@ -21,10 +21,33 @@ class DeploymentWorker:
         self._running = True
         asyncio.create_task(self._run_health_checker())
         asyncio.create_task(self._run_token_rotator())
+        asyncio.create_task(self._run_db_watchdog())
         logger.info("Deployment worker started")
 
     async def stop(self):
         self._running = False
+
+    # ─────────────────────────────────────────────
+    # DB Watchdog — every 3 minutes
+    # ─────────────────────────────────────────────
+    async def _run_db_watchdog(self):
+        """Keep MongoDB alive.
+
+        A stale Mongo connection is the classic cause of the bot 'going dead'
+        after a few days: buttons (which do a DB write first) stop responding
+        while /start keeps working. Reconnecting here keeps everything healthy.
+        """
+        while self._running:
+            await asyncio.sleep(180)
+            try:
+                await database.ping()
+            except Exception as e:
+                logger.error(f"DB watchdog: ping failed ({e}); reconnecting MongoDB client...")
+                try:
+                    await database.reconnect()
+                    logger.info("DB watchdog: MongoDB reconnected successfully")
+                except Exception as re_err:
+                    logger.error(f"DB watchdog: reconnect failed: {re_err}")
 
     # ─────────────────────────────────────────────
     # Health Checker — every 60s
@@ -44,28 +67,50 @@ class DeploymentWorker:
 
         for dep in all_deployments:
             try:
-                token_doc = await database.get_railway_token(dep["railway_token"])
+                token = dep.get("railway_token")
+                token_doc = await database.get_railway_token(token) if token else None
                 if not token_doc or not token_doc.get("is_active") or token_doc.get("credits", 5.0) <= 0:
-                    logger.warning(f"Token invalid or exhausted for deployment {dep['deployment_id']}, purging...")
-                    await deployment_engine.purge_expired_token(
-                        dep["railway_token"],
-                        reason="Token invalid, inactive, or credits exhausted",
-                    )
+                    logger.warning(f"Token inactive/exhausted for deployment {dep['deployment_id']} — auto-switching API...")
+                    await self._auto_switch(dep, reason="Hosting token inactive or credits exhausted")
                     continue
-                client = RailwayClient(dep["railway_token"])
+
+                client = RailwayClient(token)
                 try:
                     result = await client.get_deployment(dep["railway_deployment_id"])
                     if result and result.get("deployment"):
                         status = (result["deployment"].get("status") or "unknown").upper()
                         if status in ("CRASHED", "FAILED", "SLEEPING"):
-                            await deployment_engine.restart_deployment(dep["deployment_id"])
-                            logger.info(f"Restarted deployment {dep['deployment_id']} due to status: {status}")
+                            restarted = await deployment_engine.restart_deployment(dep["deployment_id"])
+                            if restarted:
+                                logger.info(f"Restarted deployment {dep['deployment_id']} due to status: {status}")
+                            else:
+                                logger.warning(f"Restart failed for {dep['deployment_id']} ({status}) — auto-switching API...")
+                                await self._auto_switch(dep, reason=f"Deployment {status}, restart failed")
                 except Exception as e:
-                    logger.error(f"Health check failed for {dep['deployment_id']}: {e}")
+                    err = str(e)
+                    if is_permanent_token_error(err) or "401" in err:
+                        logger.warning(f"Token dead for deployment {dep['deployment_id']} ({err[:80]}) — auto-switching API...")
+                        await self._auto_switch(dep, reason="Railway token invalid/expired/restricted")
+                    else:
+                        logger.error(f"Health check failed for {dep['deployment_id']}: {e}")
                 finally:
                     await client.close()
             except Exception as e:
                 logger.error(f"Deployment check error: {e}")
+
+    async def _auto_switch(self, dep: dict, reason: str = ""):
+        """Move a deployment off a dead token onto a healthy one (never purges)."""
+        dep_id = dep.get("deployment_id")
+        dead_token = dep.get("railway_token")
+        if dead_token:
+            try:
+                await database.disable_token(dead_token)
+            except Exception:
+                pass
+        if await deployment_engine.switch_token(dep_id, dead_token=dead_token):
+            logger.info(f"Deployment {dep_id} auto-switched to a healthy Railway API token")
+        else:
+            logger.warning(f"Auto-switch failed for deployment {dep_id} (reason: {reason}); no healthy token available")
 
     # ─────────────────────────────────────────────
     # Token Rotator — every 5 minutes
@@ -86,6 +131,8 @@ class DeploymentWorker:
         for token_doc in all_tokens:
             token = token_doc["token"]
             token_short = token[:8] + "..."
+            if not token_doc.get("is_active"):
+                continue
             client = RailwayClient(token)
 
             try:
@@ -93,10 +140,15 @@ class DeploymentWorker:
                 try:
                     valid = await asyncio.wait_for(client.validate_token(), timeout=20)
                     if not valid:
-                        logger.warning(f"Token {token_short} is invalid/restricted — purging all data")
-                        await deployment_engine.purge_expired_token(
+                        logger.warning(f"Token {token_short} is invalid/restricted — disabling & auto-switching deployments")
+                        await database.disable_token(token)
+                        result = await deployment_engine.migrate_deployments_for_token(
                             token,
                             reason="Token validation failed (invalid, expired, or restricted by Railway)",
+                        )
+                        logger.info(
+                            f"Token {token_short}: auto-switched {len(result['migrated'])} "
+                            f"deployment(s), {len(result['failed'])} could not be switched"
                         )
                         continue
                 except asyncio.TimeoutError:
@@ -119,10 +171,15 @@ class DeploymentWorker:
                         credits = abs(credit_bal) if credit_bal is not None else 5.0
 
                 if credits <= 0:
-                    logger.warning(f"Token {token_short} exhausted credits ({credits}) — purging all data")
-                    await deployment_engine.purge_expired_token(
+                    logger.warning(f"Token {token_short} exhausted credits ({credits}) — disabling & auto-switching deployments")
+                    await database.disable_token(token)
+                    result = await deployment_engine.migrate_deployments_for_token(
                         token,
                         reason=f"Token credit balance exhausted ({credits})",
+                    )
+                    logger.info(
+                        f"Token {token_short}: auto-switched {len(result['migrated'])} "
+                        f"deployment(s), {len(result['failed'])} could not be switched"
                     )
                     continue
 
