@@ -1,5 +1,8 @@
+import logging
 from motor.motor_asyncio import AsyncIOMotorClient
 from bot.config.settings import settings
+
+logger = logging.getLogger(__name__)
 
 
 class Database:
@@ -21,8 +24,17 @@ class Database:
             maxPoolSize=50,
         )
         self.db = self.client[settings.MONGO_DB]
-        await self._create_indexes()
-        await self.reset_current_deployments()
+        # Never let setup crash startup: when the Atlas cluster is over its
+        # storage quota every write (including create_index) is blocked, which
+        # used to take the whole bot down.
+        try:
+            await self._create_indexes()
+        except Exception as e:
+            logger.error(f"Index creation skipped: {e}")
+        try:
+            await self.reset_current_deployments()
+        except Exception as e:
+            logger.error(f"reset_current_deployments skipped: {e}")
 
     async def ping(self):
         if self.db is None:
@@ -41,13 +53,30 @@ class Database:
         await self.connect()
 
     async def _create_indexes(self):
-        await self.db.users.create_index("user_id", unique=True)
-        await self.db.deployments.create_index("deployment_id", unique=True)
-        await self.db.railway_tokens.create_index("token", unique=True)
-        await self.db.force_subs.create_index("channel_id", unique=True)
-        await self.db.plans.create_index("plan_id", unique=True)
-        await self.db.wallet.create_index("user_id", unique=True)
-        await self.db.referrals.create_index("user_id", unique=True)
+        # Each index is created independently so one failure (e.g. Atlas quota
+        # reached, writes blocked) can never abort the rest or crash startup.
+        indexes = [
+            ("users", "user_id", {"unique": True}),
+            ("deployments", "deployment_id", {"unique": True}),
+            ("railway_tokens", "token", {"unique": True}),
+            ("force_subs", "channel_id", {"unique": True}),
+            ("plans", "plan_id", {"unique": True}),
+            ("wallet", "user_id", {"unique": True}),
+            ("referrals", "user_id", {"unique": True}),
+        ]
+        for coll, field, opts in indexes:
+            try:
+                await self.db[coll].create_index(field, **opts)
+            except Exception as e:
+                logger.error(f"Index {coll}.{field} skipped: {e}")
+        # Auto-expire audit logs so an append-only collection can never fill the
+        # 512 MB free Atlas cluster again.
+        try:
+            await self.db.logs.create_index(
+                "timestamp", expireAfterSeconds=settings.LOG_TTL_SECONDS
+            )
+        except Exception as e:
+            logger.error(f"logs TTL index skipped: {e}")
 
     async def close(self):
         if self.client:
@@ -250,6 +279,27 @@ class Database:
 
     async def get_recent_logs(self, limit: int = 50):
         return await self.db.logs.find({}).sort("timestamp", -1).limit(limit).to_list(None)
+
+    async def cleanup_old_logs(self, keep_days: int = 2) -> int:
+        """Delete audit logs older than `keep_days` to free storage.
+
+        Safe to call repeatedly; returns the number of deleted documents.
+        """
+        from datetime import datetime, timedelta
+        cutoff = datetime.utcnow() - timedelta(days=keep_days)
+        result = await self.db.logs.delete_many({"timestamp": {"$lt": cutoff}})
+        return result.deleted_count
+
+    async def get_collection_sizes(self) -> dict:
+        """Per-collection storage usage, so the biggest collection is obvious."""
+        sizes = {}
+        for name in await self.db.list_collection_names():
+            try:
+                stats = await self.db.command("collStats", name)
+                sizes[name] = stats.get("size", 0)
+            except Exception:
+                continue
+        return sizes
 
     # ---- Analytics ----
     async def get_db_stats(self):

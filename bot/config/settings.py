@@ -20,6 +20,8 @@ class Settings:
     SUDO_IDS: List[int] = [int(x) for x in os.getenv("SUDO_IDS", "").split(",") if x]
     LOG_GROUP_ID: int = int(os.getenv("LOG_GROUP_ID", 0))
     ERROR_LOG_ID: int = int(os.getenv("ERROR_LOG_ID", 0))
+    # Auto-expire audit logs after 2 days so they never fill the free Atlas cluster.
+    LOG_TTL_SECONDS: int = int(os.getenv("LOG_TTL_SECONDS", 2 * 24 * 3600))
 
     DOMAIN: str = os.getenv("DOMAIN", "localhost")
     PORT: int = int(os.getenv("PORT", 8000))

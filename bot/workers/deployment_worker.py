@@ -22,10 +22,41 @@ class DeploymentWorker:
         asyncio.create_task(self._run_health_checker())
         asyncio.create_task(self._run_token_rotator())
         asyncio.create_task(self._run_db_watchdog())
+        asyncio.create_task(self._run_db_maintenance())
         logger.info("Deployment worker started")
 
     async def stop(self):
         self._running = False
+
+    # ─────────────────────────────────────────────
+    # DB Maintenance — every 6 hours
+    # ─────────────────────────────────────────────
+    async def _run_db_maintenance(self):
+        """Keep the free 512 MB Atlas cluster from filling up.
+
+        The `logs` collection is append-only, so without pruning it eventually
+        hits the storage quota and blocks every write (bot startup included).
+        Run once immediately (so a full cluster is relieved right away) and then
+        periodically; the TTL index on `logs.timestamp` is a second safety net.
+        """
+        while self._running:
+            try:
+                removed = await asyncio.wait_for(
+                    database.cleanup_old_logs(keep_days=2), timeout=60
+                )
+                if removed:
+                    logger.info(f"DB maintenance: removed {removed} old log entries")
+                sizes = await database.get_collection_sizes()
+                if sizes:
+                    total_kb = sum(sizes.values()) / 1024
+                    logger.info(
+                        "DB maintenance: collection sizes (KB): "
+                        + ", ".join(f"{k}={v / 1024:.1f}" for k, v in sorted(sizes.items()))
+                        + f" | total≈{total_kb:.0f} KB"
+                    )
+            except Exception as e:
+                logger.error(f"DB maintenance error: {e}")
+            await asyncio.sleep(6 * 3600)
 
     # ─────────────────────────────────────────────
     # DB Watchdog — every 3 minutes
