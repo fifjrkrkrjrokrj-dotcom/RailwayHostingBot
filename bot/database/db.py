@@ -290,16 +290,36 @@ class Database:
         result = await self.db.logs.delete_many({"timestamp": {"$lt": cutoff}})
         return result.deleted_count
 
-    async def get_collection_sizes(self) -> dict:
-        """Per-collection storage usage, so the biggest collection is obvious."""
-        sizes = {}
-        for name in await self.db.list_collection_names():
+    async def get_cluster_storage_report(self) -> dict:
+        """Storage used across ALL databases on the cluster, largest first.
+
+        The free Atlas tier limit is per-cluster, not per-database, so other
+        apps sharing the same cluster can fill it and block our writes. This
+        report makes the real storage hog obvious.
+        """
+        try:
+            names = await self.client.list_database_names()
+        except Exception:
+            names = [settings.MONGO_DB]
+        databases = []
+        total = 0
+        for name in names:
+            if name in ("admin", "local", "config"):
+                continue
             try:
-                stats = await self.db.command("collStats", name)
-                sizes[name] = stats.get("size", 0)
+                st = await self.client[name].command("dbStats")
             except Exception:
                 continue
-        return sizes
+            storage = st.get("storageSize", 0)
+            total += storage
+            databases.append({
+                "name": name,
+                "storage": storage,
+                "storage_mb": storage / 1024 / 1024,
+                "objects": st.get("objects", 0),
+            })
+        databases.sort(key=lambda d: d["storage"], reverse=True)
+        return {"total": total, "databases": databases}
 
     # ---- Analytics ----
     async def get_db_stats(self):

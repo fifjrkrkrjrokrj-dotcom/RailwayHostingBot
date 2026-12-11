@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import time
+from bot.config.settings import settings
 from bot.database.db import database
 from bot.deployment.engine import deployment_engine
 from railway.token_manager import token_manager
@@ -16,6 +18,7 @@ RUNNING_STATUSES = {"SUCCESS", "RUNNING", "BUILDING", "INITIALIZING", "QUEUED", 
 class DeploymentWorker:
     def __init__(self):
         self._running = False
+        self._last_storage_alert = 0.0
 
     async def start(self):
         self._running = True
@@ -32,31 +35,45 @@ class DeploymentWorker:
     # DB Maintenance — every 6 hours
     # ─────────────────────────────────────────────
     async def _run_db_maintenance(self):
-        """Keep the free 512 MB Atlas cluster from filling up.
+        """Keep the cluster from filling up and block the bot's writes.
 
-        The `logs` collection is append-only, so without pruning it eventually
-        hits the storage quota and blocks every write (bot startup included).
-        Run once immediately (so a full cluster is relieved right away) and then
-        periodically; the TTL index on `logs.timestamp` is a second safety net.
+        Two jobs every cycle:
+          1. Purge old audit logs (the `logs` collection is append-only).
+          2. Report cluster-wide storage. The Atlas free tier limit is per
+             cluster, so other databases on the same cluster (other bots) can
+             fill it; alert the owner before it hits 100% and blocks writes.
         """
         while self._running:
             try:
                 removed = await asyncio.wait_for(
-                    database.cleanup_old_logs(keep_days=2), timeout=60
+                    database.cleanup_old_logs(keep_days=settings.LOG_KEEP_DAYS), timeout=60
                 )
                 if removed:
                     logger.info(f"DB maintenance: removed {removed} old log entries")
-                sizes = await database.get_collection_sizes()
-                if sizes:
-                    total_kb = sum(sizes.values()) / 1024
+
+                report = await database.get_cluster_storage_report()
+                if report and report.get("databases"):
+                    total = report["total"]
+                    limit = settings.CLUSTER_STORAGE_LIMIT_MB
+                    pct = (total / (limit * 1024 * 1024) * 100) if limit else 0
+                    top = report["databases"][:5]
                     logger.info(
-                        "DB maintenance: collection sizes (KB): "
-                        + ", ".join(f"{k}={v / 1024:.1f}" for k, v in sorted(sizes.items()))
-                        + f" | total≈{total_kb:.0f} KB"
+                        f"DB maintenance: cluster storage {total / 1024 / 1024:.1f} MB / "
+                        f"{limit} MB ({pct:.0f}%) | top: "
+                        + ", ".join(f"{d['name']}={d['storage_mb']:.1f}MB" for d in top)
                     )
+                    if pct >= 85 and (time.time() - self._last_storage_alert) > 86400:
+                        self._last_storage_alert = time.time()
+                        from bot.services.log_service import owner_log
+                        await owner_log.send_log(
+                            "storage_warning",
+                            used=f"{total / 1024 / 1024:.1f} MB of {limit} MB ({pct:.0f}%)",
+                            biggest=", ".join(f"{d['name']} ({d['storage_mb']:.0f} MB)" for d in top),
+                            action="Free space in Atlas or upgrade the cluster tier before writes get blocked.",
+                        )
             except Exception as e:
                 logger.error(f"DB maintenance error: {e}")
-            await asyncio.sleep(6 * 3600)
+            await asyncio.sleep(settings.DB_MAINTENANCE_INTERVAL)
 
     # ─────────────────────────────────────────────
     # DB Watchdog — every 3 minutes

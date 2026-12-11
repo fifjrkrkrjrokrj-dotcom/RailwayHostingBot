@@ -35,6 +35,7 @@ class OwnerLogService:
             "referral_earned": "🏆 REFERRAL EARNED",
             "broadcast_used": "📢 BROADCAST SENT",
             "token_warning": "⚠ LOW ACTIVE TOKENS",
+            "storage_warning": "💾 MONGODB STORAGE WARNING",
             "abuse_detected": "⚠ ABUSE DETECTED",
             # Token cleanup events
             "orphan_cleanup": "🧹 ORPHAN PROJECT DELETED",

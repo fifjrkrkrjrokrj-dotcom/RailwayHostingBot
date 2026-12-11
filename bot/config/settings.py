@@ -22,6 +22,11 @@ class Settings:
     ERROR_LOG_ID: int = int(os.getenv("ERROR_LOG_ID", 0))
     # Auto-expire audit logs after 2 days so they never fill the free Atlas cluster.
     LOG_TTL_SECONDS: int = int(os.getenv("LOG_TTL_SECONDS", 2 * 24 * 3600))
+    LOG_KEEP_DAYS: int = int(os.getenv("LOG_KEEP_DAYS", 2))
+    # The Atlas free tier limit is per-cluster, so warn before other databases
+    # (other bots sharing the same cluster) fill it up and block our writes.
+    CLUSTER_STORAGE_LIMIT_MB: int = int(os.getenv("CLUSTER_STORAGE_LIMIT_MB", 512))
+    DB_MAINTENANCE_INTERVAL: int = int(os.getenv("DB_MAINTENANCE_INTERVAL", 6 * 3600))
 
     DOMAIN: str = os.getenv("DOMAIN", "localhost")
     PORT: int = int(os.getenv("PORT", 8000))
